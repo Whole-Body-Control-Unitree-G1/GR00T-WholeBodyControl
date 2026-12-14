@@ -1,4 +1,5 @@
 from copy import deepcopy
+import time
 from typing import Dict
 
 import gymnasium as gym
@@ -14,6 +15,10 @@ from decoupled_wbc.control.envs.g1.utils.joint_safety import JointSafetyMonitor
 from decoupled_wbc.control.robot_model.instantiation.g1 import instantiate_g1_robot_model
 from decoupled_wbc.control.robot_model.robot_model import RobotModel
 from decoupled_wbc.control.utils.ros_utils import ROSManager
+
+
+GC_RAMP_SECONDS = 5.0
+GC_MAX_TORQUE = 6.0  # N m, per joint
 
 
 class G1Env(HumanoidEnv):
@@ -47,10 +52,14 @@ class G1Env(HumanoidEnv):
         self.enable_gravity_compensation = config.get("enable_gravity_compensation", False)
         self.gravity_compensation_joints = config.get("gravity_compensation_joints", ["arms"])
 
-        if self.enable_gravity_compensation:
-            print(
-                f"Gravity compensation enabled for joint groups: {self.gravity_compensation_joints}"
-            )
+        # The two settings above never reached the motors on the real robot. This one does: feedforward
+        # gravity torque = scale * model torque, 0 = off. The launcher passes the flags above, so they must not enable it.
+        self.gravity_compensation_scale = config.get("gravity_compensation_scale", 0.0) or 0.0
+        self._gc_joints = self.gravity_compensation_joints or ["arms"]  # None would mean every joint, legs too
+        self._gc_start = None
+        self._gc_last_print = 0.0
+
+        print(f"Gravity compensation scale {self.gravity_compensation_scale}, joint groups {self._gc_joints}")
         if self.with_hands:
             self._hands = Hands()
             self._hands.left = G1ThreeFingerHand(is_left=True)
@@ -229,6 +238,27 @@ class G1Env(HumanoidEnv):
             }
         )
 
+    def _gravity_torque(self, body_actuator_q: np.ndarray) -> np.ndarray:
+        """Feedforward torque of the compensated joints (actuator order), ramped in and clipped; zero when off."""
+        if self.gravity_compensation_scale <= 0 or self.last_obs is None:
+            return np.zeros_like(body_actuator_q)
+        now = time.monotonic()
+        if self._gc_start is None:
+            self._gc_start = now
+        ramp = min(1.0, (now - self._gc_start) / GC_RAMP_SECONDS)
+        model_tau = self.robot_model.compute_gravity_compensation_torques(
+            self.last_obs["q"], joint_groups=self._gc_joints
+        )
+        model_tau = self.robot_model.get_body_actuated_joints(model_tau)
+        tau = np.clip(self.gravity_compensation_scale * ramp * model_tau, -GC_MAX_TORQUE, GC_MAX_TORQUE)
+        if now - self._gc_last_print > 2.0:
+            self._gc_last_print = now
+            measured = self.robot_model.get_body_actuated_joints(self.last_obs["tau_est"])
+            active = np.flatnonzero(tau)
+            print(f"gravity: ramp {ramp:.2f} joints {active.tolist()} sent {np.round(tau[active], 2).tolist()} "
+                  f"motor tau_est {np.round(measured[active], 2).tolist()}")
+        return tau
+
     def queue_action(self, action: Dict[str, any]):
         # Safety check
         if self.last_obs is not None:
@@ -242,7 +272,7 @@ class G1Env(HumanoidEnv):
             {
                 "body_q": body_actuator_q,
                 "body_dq": np.zeros_like(body_actuator_q),
-                "body_tau": np.zeros_like(body_actuator_q),
+                "body_tau": self._gravity_torque(body_actuator_q),
             }
         )
 

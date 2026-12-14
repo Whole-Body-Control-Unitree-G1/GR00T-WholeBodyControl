@@ -48,6 +48,7 @@ def override_wbc_config(
         "keyboard_dispatcher_type": config.keyboard_dispatcher_type,
         "enable_gravity_compensation": config.enable_gravity_compensation,
         "gravity_compensation_joints": config.gravity_compensation_joints,
+        "gravity_compensation_scale": config.gravity_compensation_scale,
         "high_elbow_pose": config.high_elbow_pose,
         "stand_cmd_threshold": config.stand_cmd_threshold,
     }
@@ -62,10 +63,7 @@ def override_wbc_config(
         for key in key_to_value:
             wbc_config[key] = key_to_value[key]
 
-    # g1 kp, kd, sim2real gap
-    if config.env_type == "real":
-        # update waist pitch damping, index 14
-        wbc_config["MOTOR_KD"][14] = wbc_config["MOTOR_KD"][14] - 10
+    # Upstream subtracted 10 from waist pitch damping (index 14) on the real robot here: 5 - 10 = -5, negative damping.
 
     return wbc_config
 
@@ -154,6 +152,9 @@ class BaseConfig(ArgsConfigTemplate):
 
     gravity_compensation_joints: Optional[list[str]] = None
     """Joint groups to apply gravity compensation to (e.g., ['arms', 'left_arm', 'right_arm'])."""
+
+    gravity_compensation_scale: float = 0.0
+    """Real robot: feedforward gravity torque = this * model torque. 0 = off, whatever the two options above say."""
     # Teleop/Device Configuration
     body_control_device: str = "dummy"
     """Device to use for body control. Options: dummy, vive, iphone, leapmotion, joycon."""

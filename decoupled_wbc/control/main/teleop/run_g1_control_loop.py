@@ -130,9 +130,12 @@ def main(config: ControlLoopConfig):
 
                 # Measure action queue time
                 with telemetry.timer("queue_action"):
-                    if upper_body_cmd:
-                        wbc_action["left_gripper_cmd"] = upper_body_cmd.get("left_gripper_cmd", 5.5)  # Dex1 5.5 rad = open
-                        wbc_action["right_gripper_cmd"] = upper_body_cmd.get("right_gripper_cmd", 5.5)  # Dex1 5.5 rad = open
+                    # get_msg() returns a goal once: on the ticks between goals (this loop 50 Hz, teleop 20 Hz, policy
+                    # 30 Hz) keep the last one, or G1Env's default (open) alternates with the command and the Dex1 chatters
+                    gripper_cmd = upper_body_cmd or last_teleop_cmd
+                    if gripper_cmd:
+                        wbc_action["left_gripper_cmd"] = gripper_cmd.get("left_gripper_cmd", 5.5)  # Dex1 5.5 rad = open
+                        wbc_action["right_gripper_cmd"] = gripper_cmd.get("right_gripper_cmd", 5.5)  # Dex1 5.5 rad = open
                     env.queue_action(wbc_action)
 
                 # Publish status information for InteractiveModeController
