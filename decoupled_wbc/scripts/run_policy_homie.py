@@ -10,11 +10,11 @@ Asynchronous, as real time requires: the control thread keeps executing the curr
 in flight; when it returns, the new chunk takes over at the row the robot has reached. With --rtc the request carries
 the old chunk's remaining rows and the expected delay (real-time chunking: the server guides the new chunk onto them).
 
-Safety: commands clipped (walk speed, height <= 0.74 like the PICO teleop, torso), arm targets clipped to the training
-range (--norm-stats, q01 / q99 +- --joint-margin) and rate limited (--max-joint-speed); Ctrl+C (or the end) holds the
+Safety: commands clipped (walk speed, height <= 0.74 like the PICO teleop, torso), arm targets clipped to the joint
+limits (minus --joint-margin) and rate limited (--max-joint-speed); Ctrl+C (or the end) holds the
 current pose with zero walk. Stop the PICO teleop loop first: both publish the control goal.
 
-    python decoupled_wbc/scripts/run_policy_homie.py --policy-host lamb.mech.northwestern.edu \\
+    python decoupled_wbc/scripts/run_policy_homie.py --policy-host <server host> \\
         --norm-stats /path/to/30000/assets/kjswaroopNU/g1_cube_right_homie/norm_stats.json --dry-run
 """
 
@@ -52,8 +52,11 @@ class Args:
     policy_port: int = 8000
     prompt: str = "Pick up the rubiks cube."
     norm_stats: Optional[Path] = None
-    """The checkpoint's norm_stats.json: arm targets are clipped to the training q01..q99 +- joint_margin."""
-    joint_margin: float = 0.1
+    """Not used any more (the launcher still passes it): arm targets were clipped to the training q01..q99 here."""
+    joint_margin: float = 0.02
+    """rad: waist and arm targets are clipped this far inside the robot model's joint limits."""
+    waist_limit: float = 0.26
+    """rad: tighter clip on the three waist joints (15 deg); the policy's waist commands are jumpy."""
     max_joint_speed: float = 1.5
     """rad/s: per-row change of every arm target is limited to this (a jump between chunks cannot whip the arm)."""
     fps: int = 30
@@ -61,19 +64,42 @@ class Args:
     execute: int = 6
     """Rows executed per query (6 = 0.2 s at 30 fps, as in the sim tests)."""
     rtc: bool = True
+    sync: bool = False
+    """Synchronous execution, as the sim studies' plain mode: execute the first --execute rows of a chunk, then wait
+    for the next chunk (queried with the observation taken after the last row) and start it at row 0. No RTC, no rows
+    skipped. While the request is in flight the last row is repeated (walk command kept for --sync-grace s, then 0)."""
+    sync_grace: float = 0.5
     max_seconds: float = 60.0
     max_vx: float = 0.2
     max_vy: float = 0.15
     max_wz: float = 0.3
     min_height: float = 0.62
     max_height: float = 0.74
+    height_offset: float = 0.0
+    """Added to the policy's base height command before the clip: matches the desk-to-pelvis height of the training
+    scenes (sim v2: 0.70 command, desk top ~0.69 m; a 0.75 m real desk needs about +0.05, with --max-height 0.76)."""
     max_torso: float = 0.2
     gripper_open: float = 5.5
+    grip_time: float = 0.5
+    """Seconds for a full gripper travel: the policy's command is a 0 / 1 step, sent as is it slams the Dex1 (0 = off)."""
     grip_debounce: int = 10
     """Rows (at fps) the policy must ask for the other gripper state before the gripper switches (0 = off)."""
     """Dex1 angle when open (0 = closed); the policy's gripper command > 0.5 closes."""
     interface: str = "enp0s31f6"
     camera_url: str = "tcp://192.168.123.164:5555"
+    smooth_hz: float = 0.0
+    """Low-pass the waist / arm targets at this cutoff (Hz) before the rate limit, so chunk switches do not jerk the
+    torso (the sim studies ran their client with 4); 0 = off."""
+    freeze_waist: bool = False
+    """Ignore the policy's 3 waist targets and hold the waist at --waist-deg (a test: is the policy-driven waist what
+    makes the upper body rock?); arms, legs, base, head and grippers stay under the policy."""
+    waist_deg: tuple[float, float, float] = (5.8, 2.5, 2.4)
+    """With --freeze-waist: waist yaw, roll, pitch (deg), the v2 training medians."""
+    record_cameras: tuple[str, ...] = ("ego_view", "right_wrist")
+    """Camera streams saved during the run as <out>_<camera>.mjpeg (the bridge's JPEGs, every set, with times in the
+    log as cam_t); () = off. To mp4: ffmpeg -framerate 30 -i x.mjpeg -c:v libx264 x.mp4"""
+    mask_cameras: tuple[str, ...] = ()
+    """Cameras sent to the policy as black images (a test): ego_view, left_wrist, right_wrist. Recording is not affected."""
     dry_run: bool = False
     """Query the policy and print what would be sent, publish nothing."""
     out: Path = Path("/tmp/run_policy_homie.npz")
@@ -91,12 +117,14 @@ class Runner:
         self.slots = np.array([upper_names.index(n) for n in rec.UPPER_JOINTS])
         self.upper_in_state = np.array([rec.SCALEBFM_JOINTS.index(n) for n in rec.UPPER_JOINTS])
         self.cols = np.arange(7, 24)
-        self.lo = np.full(17, -np.inf)
-        self.hi = np.full(17, np.inf)
-        if args.norm_stats is not None:
-            stats = json.loads(args.norm_stats.read_text())["norm_stats"]["actions"]
-            self.lo = np.asarray(stats["q01"])[7:24] - args.joint_margin
-            self.hi = np.asarray(stats["q99"])[7:24] + args.joint_margin
+        groups = np.asarray(model.get_joint_group_indices("upper_body"))
+        limit_ids = groups[self.slots] - (7 if model.is_floating_base_model else 0)
+        self.lo = model.lower_joint_limits[limit_ids] + args.joint_margin
+        self.hi = model.upper_joint_limits[limit_ids] - args.joint_margin
+        self.lo[:3] = np.maximum(self.lo[:3], -args.waist_limit)  # the first three of UPPER_JOINTS are the waist
+        self.hi[:3] = np.minimum(self.hi[:3], args.waist_limit)
+        print("joint limits (deg):", {n: (round(float(np.degrees(l)), 1), round(float(np.degrees(h)), 1))
+                                      for n, l, h in zip(rec.UPPER_JOINTS, self.lo, self.hi)})
         self.policy = websocket_client_policy.WebsocketClientPolicy(args.policy_host, args.policy_port)
         print(f"policy server: {self.policy.get_server_metadata()}")
         if not args.dry_run:
@@ -105,9 +133,13 @@ class Runner:
         self.lock = threading.Lock()
         self.chunk, self.row, self.executed = None, 0, 0  # current chunk, next row, rows executed in total
         self.last_upper = None
+        self.grip_cmd = None  # rate-limited gripper command (rad)
         self.grip_closed, self.grip_count = [False, False], [0, 0]  # debounced gripper state, rows asking to switch
         self.stop = False
-        self.log = {"t": [], "state": [], "chunk": [], "infer_ms": [], "start_row": []}
+        self.log = {"t": [], "state": [], "chunk": [], "infer_ms": [], "start_row": [], "images": []}
+        self.cam_t = []  # arrival time of every recorded camera set (s from the start)
+        self.ticks = []  # per 30 Hz tick: (time, row index in its chunk, hold flag, the 28-D row sent)
+        self.t_start = None
 
     # ------------------------------------------------------------------ observation
     def observe(self):
@@ -127,15 +159,22 @@ class Runner:
         for name, key in CAMERA_KEYS.items():
             bgr = cv2.imdecode(np.frombuffer(o.images[name], np.uint8), cv2.IMREAD_COLOR)
             images[key] = image_tools.resize_with_pad(bgr[..., ::-1], 224, 224)
+            if name in self.args.mask_cameras:
+                images[key] = np.zeros_like(images[key])
         return state, images
 
     # ------------------------------------------------------------------ output
     def send(self, row: np.ndarray, hold: bool = False):
         a = self.args
         nav = np.zeros(3) if hold else np.clip(row[0:3], [-a.max_vx, -a.max_vy, -a.max_wz], [a.max_vx, a.max_vy, a.max_wz])
-        height = float(np.clip(row[3], a.min_height, a.max_height))
+        height = float(np.clip(row[3] + a.height_offset, a.min_height, a.max_height))
         torso = np.clip(row[4:7], -a.max_torso, a.max_torso)
         target = np.clip(row[self.cols], self.lo, self.hi)
+        if a.freeze_waist:  # the first three of UPPER_JOINTS are waist yaw, roll, pitch
+            target[:3] = np.radians(a.waist_deg)
+        if a.smooth_hz > 0 and self.last_upper is not None:  # first-order low-pass at the row rate
+            alpha = 1.0 - np.exp(-2.0 * np.pi * a.smooth_hz / a.fps)
+            target = self.last_upper + alpha * (target - self.last_upper)
         if self.last_upper is not None:  # rate limit
             step = a.max_joint_speed / a.fps
             target = self.last_upper + np.clip(target - self.last_upper, -step, step)
@@ -149,7 +188,12 @@ class Runner:
                     self.grip_closed[i], self.grip_count[i] = not self.grip_closed[i], 0
             else:
                 self.grip_count[i] = 0
-        grip = [0.0 if c else a.gripper_open for c in self.grip_closed]
+        goal = np.array([0.0 if c else a.gripper_open for c in self.grip_closed])
+        if self.grip_cmd is None or a.grip_time <= 0:
+            self.grip_cmd = goal
+        step = a.gripper_open / (a.grip_time * a.fps) if a.grip_time > 0 else a.gripper_open
+        self.grip_cmd = self.grip_cmd + np.clip(goal - self.grip_cmd, -step, step)
+        grip = [float(g) for g in self.grip_cmd]
         head = [float(np.clip(row[26], *HEAD_YAW_LIMITS)), float(np.clip(row[27], *HEAD_PITCH_LIMITS))]
         if a.dry_run:
             return
@@ -163,6 +207,29 @@ class Runner:
         msg.position = head
         self.head_pub.publish(msg)
 
+    def camera_recorder(self, start: float):
+        """Own subscriber on the camera bridge: append every JPEG set of --record-cameras to .mjpeg files."""
+        import msgpack
+        import zmq
+        sock = zmq.Context.instance().socket(zmq.SUB)
+        sock.setsockopt_string(zmq.SUBSCRIBE, "")
+        sock.setsockopt(zmq.RCVHWM, 4)
+        sock.connect(self.args.camera_url)
+        base = str(self.args.out)[:-4] if str(self.args.out).endswith(".npz") else str(self.args.out)
+        files = {name: open(f"{base}_{name}.mjpeg", "wb") for name in self.args.record_cameras}
+        try:
+            while not self.stop:
+                if not sock.poll(200):
+                    continue
+                images = msgpack.unpackb(sock.recv(), raw=False)["images"]
+                self.cam_t.append(time.monotonic() - start)
+                for name, f in files.items():
+                    f.write(images[name])
+        finally:
+            for f in files.values():
+                f.close()
+            sock.close(0)
+
     def control_loop(self):
         """30 Hz: execute the current chunk row by row; past its end, hold the last row with zero walk."""
         period = 1.0 / self.args.fps
@@ -170,14 +237,18 @@ class Runner:
         while not self.stop:
             with self.lock:
                 if self.chunk is not None:
-                    hold = self.row >= len(self.chunk)
+                    grace = int(self.args.sync_grace * self.args.fps) if self.args.sync else 0
+                    past_end = self.row >= len(self.chunk)
+                    hold = self.row >= len(self.chunk) + grace  # sync: keep the walk command while the query runs
                     row = self.chunk[min(self.row, len(self.chunk) - 1)]
                     self.row += 1
-                    self.executed += 0 if hold else 1
+                    self.executed += 0 if past_end else 1
                 else:
                     row, hold = None, True
             if row is not None:
                 self.send(row, hold=hold)
+                if self.t_start is not None:
+                    self.ticks.append(np.concatenate([[time.monotonic() - self.t_start, self.row - 1, float(hold)], row]))
             tick += period
             time.sleep(max(0.0, tick - time.monotonic()))
 
@@ -195,10 +266,11 @@ class Runner:
             t0 = time.monotonic()
             chunk = np.asarray(self.policy.infer(request)["actions"], np.float64)
             print(f"warm-up {i + 1}/3: {1000 * (time.monotonic() - t0):.0f} ms", flush=True)
-            if a.rtc:
+            if a.rtc and not a.sync:
                 request = {**request, "rtc_prev_actions": chunk[a.execute:].astype(np.float32),
                            "rtc_inference_delay": 9, "rtc_prefix_attention_horizon": len(chunk) - a.execute,
                            "rtc_use_vjp": False}
+        print(f"mode: {'synchronous' if a.sync else 'asynchronous' + (' + RTC' if a.rtc else '')}, execute {a.execute} rows")
         print(f"ready. Robot standing, PICO teleop stopped, gantry on? Enter starts "
               f"({'DRY RUN, nothing is published' if a.dry_run else 'the policy drives the robot'}), Ctrl+C stops.")
         input()
@@ -217,17 +289,24 @@ class Runner:
         control = threading.Thread(target=self.control_loop, daemon=True)
         control.start()
         start, delay_rows = time.monotonic(), 0
+        self.t_start = start
+        if a.record_cameras:
+            threading.Thread(target=self.camera_recorder, args=(start,), daemon=True).start()
         try:
             while time.monotonic() - start < a.max_seconds:
                 # query once the current chunk has `execute` rows done (the first query at once)
                 while self.chunk is not None and self.row < a.execute and not self.stop:
                     time.sleep(0.002)
                 state, images = self.observe()
+                if not self.obs.new_images:  # no camera set since the last query (30 fps stream): a camera or the bridge died
+                    print("\nSTOP: no new camera images since the last query (camera or bridge down). Holding the pose.")
+                    break
+                self.obs.new_images = False
                 request = {"observation/state": state, **images, "prompt": a.prompt}
                 with self.lock:
                     at_query = self.executed
                     left = None if self.chunk is None else self.chunk[min(self.row, len(self.chunk)):]
-                if a.rtc and left is not None and len(left) > 0:
+                if a.rtc and not a.sync and left is not None and len(left) > 0:
                     request.update({"rtc_prev_actions": left.astype(np.float32),
                                     "rtc_inference_delay": int(min(delay_rows, len(left))),
                                     "rtc_prefix_attention_horizon": len(left), "rtc_use_vjp": False})
@@ -236,10 +315,15 @@ class Runner:
                 infer_ms = 1000 * (time.monotonic() - t0)
                 with self.lock:
                     done = self.executed - at_query  # rows the robot executed while the request was in flight
-                    self.chunk, self.row = chunk, min(done, len(chunk) - 1)
+                    if a.sync:  # only the first `execute` rows, from row 0; the control loop waits at their end
+                        done = 0
+                        self.chunk, self.row = chunk[:a.execute], 0
+                    else:
+                        self.chunk, self.row = chunk, min(done, len(chunk) - 1)
                 delay_rows = int(np.ceil(infer_ms / 1000 * a.fps))
+                sent = np.stack([images[key] for key in CAMERA_KEYS.values()])  # (3, 224, 224, 3) head, left, right
                 for k, v in (("t", t0 - start), ("state", state), ("chunk", chunk), ("infer_ms", infer_ms),
-                             ("start_row", done)):
+                             ("start_row", done), ("images", sent)):
                     self.log[k].append(v)
                 r = chunk[min(done, len(chunk) - 1)]
                 print(f"t {t0 - start:5.1f} s  infer {infer_ms:4.0f} ms  start row {done:2d}  cmd vx,vy,wz,h "
@@ -248,11 +332,14 @@ class Runner:
         except KeyboardInterrupt:
             print("\nCtrl+C: holding the current pose")
         finally:
+            a.sync_grace = 0.0  # zero walk at once
             with self.lock:  # hold: the last executed row, zero walk
                 if self.chunk is not None:
-                    self.chunk = self.chunk[max(self.row - 1, 0):max(self.row, 1)]
-                    self.row = len(self.chunk)
-            np.savez(a.out, **{k: np.asarray(v) for k, v in self.log.items()})
+                    last = min(max(self.row - 1, 0), len(self.chunk) - 1)  # sync: row can be past the chunk's end
+                    self.chunk = self.chunk[last:last + 1]
+                    self.row = 1
+            np.savez(a.out, cam_t=np.asarray(self.cam_t), ticks=np.asarray(self.ticks),
+                     **{k: np.asarray(v) for k, v in self.log.items()})
             print(f"log: {a.out}. Holding the pose (zero walk); Ctrl+C again exits (the control loop then holds on its own)")
             try:
                 while True:

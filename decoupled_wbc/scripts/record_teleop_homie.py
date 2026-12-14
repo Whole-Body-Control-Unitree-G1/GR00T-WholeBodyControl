@@ -17,7 +17,7 @@ toggle_data_abort in the teleop goal); keyboard on /keyboard_input: "c" start / 
 is a folder <out>/episode_<n>/ with data.npz (state, action, timestamps, prompt) and <camera>/<frame>.jpg;
 MagicSim's convert_real_to_lerobot.py turns the folder into a LeRobot v2.1 dataset next to the sim one.
 
-    python decoupled_wbc/scripts/record_teleop_homie.py --out /home/kjs/wbcG1/real_data/cube_right \\
+    python decoupled_wbc/scripts/record_teleop_homie.py --out <data dir>/cube_right \\
         --prompt "Pick up the rubiks cube." --interface enp0s31f6
 """
 
