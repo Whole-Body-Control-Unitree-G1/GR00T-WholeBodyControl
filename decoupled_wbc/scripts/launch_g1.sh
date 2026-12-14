@@ -23,7 +23,7 @@
 #               since the operator wears the headset; their output is piped to /tmp/g1_<session>/
 #
 # Settings (environment): ROBOT, SESSION, CONTAINER, IMAGE, IFACE, ORIN_IFACE, HEADCTRL, DATA, TASK, PROMPT, HEIGHT,
-# VOICE (0 = no voice window), VIDEO_BITRATE, POLICY_HOST, POLICY_DIR, OPENPI_CLIENT.
+# VOICE (0 = no voice window), VIDEO_BITRATE, POLICY_HOST, POLICY_DIR, POLICY_ARGS, OPENPI_CLIENT.
 set -euo pipefail
 
 ROBOT=${ROBOT:-unitree@192.168.123.164}
@@ -40,6 +40,7 @@ HEIGHT=${HEIGHT:-0.74}  # PICO teleop base height command at startup (the sim cu
 VOICE=${VOICE:-1}
 POLICY_HOST=${POLICY_HOST:-lamb.mech.northwestern.edu}  # openpi policy server (serve_policy_rtc.py, port 8000)
 POLICY_DIR=${POLICY_DIR:-$HOME/wbcG1/policies/pi05_g1_cube_abs_30000}  # holds the checkpoint's norm_stats.json
+POLICY_ARGS=${POLICY_ARGS:-}  # extra run_policy_homie.py options, e.g. "--policy-port 8011 --sync --execute 25"
 OPENPI_CLIENT=${OPENPI_CLIENT:-$HOME/wbcG1/openpi/packages/openpi-client/src}  # openpi_client, mounted read-only
 VIDEO_BITRATE=${VIDEO_BITRATE:-3000000}  # headset video (bit/s, at the ZED's 30 fps); lower it on a weak wifi
 LOGDIR=/tmp/g1_${SESSION:-g1}  # windows 6-9 output, read by the voice window
@@ -161,7 +162,7 @@ start() {
         tmux pipe-pane -t "$SESSION:$w" -o "cat >> $LOGDIR/$w.log"
     done
     # policy instead of teleop: stop window 7 first (both publish the control goal)
-    window 11 policy "docker exec -it $CONTAINER bash -c '$ROS_LAPTOP && exec python decoupled_wbc/scripts/run_policy_homie.py --policy-host $POLICY_HOST --norm-stats $POLICY_DIR/norm_stats.json --prompt \"$PROMPT\" --interface $IFACE --out $DATA/policy_\$(date +%m%d_%H%M%S).npz'" typed
+    window 11 policy "docker exec -it $CONTAINER bash -c '$ROS_LAPTOP && exec python decoupled_wbc/scripts/run_policy_homie.py --policy-host $POLICY_HOST --norm-stats $POLICY_DIR/norm_stats.json --prompt \"$PROMPT\" --interface $IFACE --out $DATA/policy_\$(date +%m%d_%H%M%S).npz $POLICY_ARGS'" typed
     [ "$VOICE" = 1 ] && window 10 voice "SESSION=$SESSION $(realpath "$0") voice"
     tmux select-window -t "$SESSION:1"
 
