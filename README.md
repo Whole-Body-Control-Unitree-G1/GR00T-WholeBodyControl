@@ -1,3 +1,8 @@
+> **This branch** adds a real-robot stack for a Unitree G1 with Dex1-1 grippers, a 2-DOF head and three cameras: one
+> launcher for the full robot, PICO teleoperation, demonstration recording and pi0.5 policy inference with HOMIE
+> walking. See [decoupled_wbc/scripts/README.md](decoupled_wbc/scripts/README.md). The rest of this file is the
+> upstream README.
+
 <div align="center">
 
   <img src="media/groot_wbc.png" width="800" alt="GEAR SONIC Header">
